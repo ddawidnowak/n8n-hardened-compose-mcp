@@ -1,0 +1,26 @@
+# Environment files with real secrets
+.env
+.env.*
+!.env.example
+
+# Generated local PKI material (never commit private keys or local certs)
+certs/*.key
+certs/*.crt
+certs/*.csr
+certs/*.pem
+certs/*.srl
+certs/*.cnf
+
+# Runtime data, SQLite databases, and backup archives
+backups/
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.tar.gz
+*.sha256
+
+# Logs & OS artifacts
+*.log
+.DS_Store
+Thumbs.db

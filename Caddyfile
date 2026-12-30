@@ -1,0 +1,97 @@
+# =============================================================================
+# Caddy Reverse Proxy Configuration for Hardened Self-Hosted n8n + n8n-mcp
+# =============================================================================
+# Features:
+#   - TLS 1.2+ / HTTP/2 termination with custom internal PKI certs by default.
+#   - Native WebSocket upgrade support + unbuffered SSE streaming (`flush_interval -1`).
+#   - Defense-in-depth on MCP endpoint: private/RFC1918 IP allowlist + Bearer auth
+#     enforced by n8n-mcp.
+#
+# Switching TLS mode for production:
+#   1. Public Let's Encrypt ACME:
+#      - Uncomment `email` in the global block and remove the `tls ...` lines
+#        below (ensure DNS points to this host and TCP 80/443 are reachable).
+#   2. Corporate Internal ACME (e.g. Smallstep step-ca / Vault PKI):
+#      - Replace `tls /etc/caddy/certs/server.crt /etc/caddy/certs/server.key`
+#        with:
+#          tls {
+#              ca https://ca.acme.internal/acme/acme/directory
+#              ca_root /etc/caddy/certs/local-ca.crt
+#          }
+# =============================================================================
+
+{
+	# Uncomment for public Let's Encrypt ACME deployments:
+	# email ops@acme.internal
+	admin 127.0.0.1:2019
+}
+
+(security_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+}
+
+# -----------------------------------------------------------------------------
+# Primary n8n Editor, Webhook, and API Endpoint
+# -----------------------------------------------------------------------------
+{$N8N_DOMAIN:n8n.local.test} {
+	tls /etc/caddy/certs/server.crt /etc/caddy/certs/server.key
+	import security_headers
+	encode zstd gzip
+
+	log {
+		output stdout
+		format json
+	}
+
+	# Caddy v2 preserves the client Host header, forwards HTTP/1.1 WebSocket
+	# upgrades (`Connection: Upgrade`), and populates X-Forwarded-* headers
+	# automatically; `flush_interval -1` prevents buffering of Server-Sent
+	# Events (SSE) used by live execution logs and streaming responses.
+	reverse_proxy n8n:5678 {
+		flush_interval -1
+		header_up X-Real-IP {remote_host}
+
+		transport http {
+			dial_timeout 10s
+			read_timeout 120s
+			write_timeout 120s
+		}
+	}
+}
+
+# -----------------------------------------------------------------------------
+# Network-Restricted n8n-mcp Endpoint (Model Context Protocol over HTTPS)
+# -----------------------------------------------------------------------------
+{$MCP_DOMAIN:mcp.local.test} {
+	tls /etc/caddy/certs/server.crt /etc/caddy/certs/server.key
+	import security_headers
+
+	log {
+		output stdout
+		format json
+	}
+
+	# Defense-in-depth: block non-private client IPs before traffic ever reaches
+	# n8n-mcp (which additionally enforces Bearer AUTH_TOKEN authentication).
+	@non_private not remote_ip private_ranges
+	respond @non_private "Forbidden" 403
+
+	reverse_proxy n8n-mcp:3000 {
+		flush_interval -1
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Host {host}
+		header_up X-Forwarded-Proto {scheme}
+
+		transport http {
+			dial_timeout 10s
+			read_timeout 120s
+			write_timeout 120s
+		}
+	}
+}

@@ -1,0 +1,195 @@
+name: Validate Hardened n8n Stack
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Lint, Schema & Security Checks
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate YAML syntax (docker-compose.yml & CI workflow)
+        run: |
+          python3 - <<'PY'
+          import sys
+          import yaml
+
+          files = ["docker-compose.yml", ".github/workflows/ci.yml"]
+          for path in files:
+              with open(path, "r", encoding="utf-8") as fh:
+                  doc = yaml.safe_load(fh)
+              assert isinstance(doc, dict), f"{path}: expected YAML mapping at root"
+              print(f"OK YAML: {path}")
+          PY
+
+      - name: Validate Docker Compose schema with .env.example
+        run: |
+          docker compose --env-file .env.example config --quiet
+          echo "OK docker compose config"
+
+      - name: Validate shell scripts (bash -n & shellcheck)
+        run: |
+          shopt -s nullglob
+          scripts=(scripts/*.sh)
+          if [ "${#scripts[@]}" -eq 0 ]; then
+            echo "ERROR: No scripts found under scripts/" >&2
+            exit 1
+          fi
+          for script in "${scripts[@]}"; do
+            bash -n "${script}"
+            echo "OK bash -n: ${script}"
+            if command -v shellcheck >/dev/null 2>&1; then
+              shellcheck -S warning "${script}"
+              echo "OK shellcheck: ${script}"
+            fi
+          done
+
+      - name: Smoke-test local CA generator and validate Caddyfile
+        run: |
+          TMP_CERTS="$(mktemp -d)"
+          trap 'rm -rf "${TMP_CERTS}"' EXIT
+          bash scripts/generate-local-ca.sh --out-dir "${TMP_CERTS}" --force
+          openssl verify -CAfile "${TMP_CERTS}/local-ca.crt" "${TMP_CERTS}/server.crt"
+          docker run --rm \
+            -v "${PWD}/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            -v "${TMP_CERTS}:/etc/caddy/certs:ro" \
+            caddy:2.9-alpine \
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+          echo "OK Caddyfile validation"
+
+      - name: Validate n8n workflow JSON schema & security rules
+        run: |
+          python3 - <<'PY'
+          import glob
+          import json
+          import re
+          import sys
+
+          SECRET_PATTERNS = [
+              re.compile(r"BEGIN [A-Z ]*PRIVATE KEY"),
+              re.compile(r"(?i)authorization\s*[:=]\s*['\"]?bearer\s+[A-Za-z0-9._\-]{16,}"),
+              re.compile(r"\b(?:sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b"),
+          ]
+
+          workflow_files = sorted(glob.glob("workflows/*.json"))
+          if not workflow_files:
+              sys.exit("ERROR: No workflow JSON files found under workflows/")
+
+          for path in workflow_files:
+              with open(path, "r", encoding="utf-8") as fh:
+                  raw = fh.read()
+                  wf = json.loads(raw)
+
+              for key in ("name", "description", "nodes", "connections", "settings"):
+                  assert key in wf and wf[key], f"{path}: missing required key '{key}'"
+
+              nodes = wf["nodes"]
+              assert isinstance(nodes, list) and nodes, f"{path}: nodes must be a non-empty list"
+
+              names = set()
+              ids = set()
+              node_by_name = {}
+              for node in nodes:
+                  nid = node.get("id")
+                  nname = node.get("name")
+                  assert nid and nid not in ids, f"{path}: missing or duplicate node id '{nid}'"
+                  assert nname and nname not in names, f"{path}: missing or duplicate node name '{nname}'"
+                  ids.add(nid)
+                  names.add(nname)
+                  node_by_name[nname] = node
+
+                  # Reject $env access in expressions (blocked in hardened n8n & leaks secrets)
+                  params_text = json.dumps(node.get("parameters", {}))
+                  assert "$env." not in params_text and "$env[" not in params_text, (
+                      f"{path}: node '{nname}' uses forbidden $env expression"
+                  )
+
+                  # Verify HTTP nodes with credentials actually enable authentication
+                  # and JSON POST bodies declare explicit contentType
+                  if node.get("type") == "n8n-nodes-base.httpRequest":
+                      params = node.get("parameters", {})
+                      if node.get("credentials"):
+                          auth = params.get("authentication", "none")
+                          assert auth != "none", f"{path}: node '{nname}' attaches credentials but leaves authentication='none'"
+                      if params.get("sendBody") is True:
+                          assert params.get("contentType"), f"{path}: node '{nname}' enables sendBody without explicit contentType"
+
+              # Validate connections graph & continueErrorOutput symmetry
+              connections = wf["connections"]
+              assert isinstance(connections, dict), f"{path}: connections must be an object"
+              for src, outputs in connections.items():
+                  assert src in names, f"{path}: connection source '{src}' does not exist"
+                  main = outputs.get("main", [])
+                  for branch in main:
+                      for edge in branch:
+                          tgt = edge.get("node")
+                          assert tgt in names, f"{path}: connection target '{tgt}' does not exist"
+
+              for nname, node in node_by_name.items():
+                  if node.get("onError") == "continueErrorOutput":
+                      main = connections.get(nname, {}).get("main", [])
+                      assert len(main) >= 2 and len(main[1]) > 0, (
+                          f"{path}: node '{nname}' sets onError='continueErrorOutput' without a wired main[1] error branch"
+                      )
+
+              # Reject secret-shaped literals anywhere in the workflow JSON
+              for pat in SECRET_PATTERNS:
+                  assert not pat.search(raw), f"{path}: matched forbidden secret pattern {pat.pattern}"
+
+              print(f"OK workflow: {path} ({len(nodes)} nodes)")
+          PY
+
+      - name: Security hygiene scan (secrets & insecure runtime flags)
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          FORBIDDEN_TRACKED_FILES = [".env"]
+          for f in FORBIDDEN_TRACKED_FILES:
+              assert not os.path.exists(f), f"ERROR: Secret file '{f}' must never be committed"
+
+          # Ensure no runtime config disables Node TLS verification
+          RUNTIME_FILES = ["docker-compose.yml", ".env.example", "Dockerfile.n8n", "Caddyfile"]
+          for path in RUNTIME_FILES:
+              with open(path, "r", encoding="utf-8") as fh:
+                  for lineno, line in enumerate(fh, 1):
+                      stripped = line.strip()
+                      if stripped.startswith("#"):
+                          continue
+                      if "NODE_TLS_REJECT_UNAUTHORIZED" in stripped:
+                          sys.exit(f"ERROR: {path}:{lineno} sets NODE_TLS_REJECT_UNAUTHORIZED")
+
+          # Scan all non-.git text files for private keys or real credential tokens
+          SECRET_PATTERNS = [
+              re.compile(r"BEGIN [A-Z ]*PRIVATE KEY"),
+              re.compile(r"\b(?:sk-live-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b"),
+          ]
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d != ".git"]
+              for fname in files:
+                  path = os.path.join(root, fname)
+                  if path == "./.github/workflows/ci.yml":
+                      continue
+                  try:
+                      with open(path, "r", encoding="utf-8") as fh:
+                          content = fh.read()
+                  except UnicodeDecodeError:
+                      continue
+                  for pat in SECRET_PATTERNS:
+                      if pat.search(content):
+                          sys.exit(f"ERROR: {path} matched secret pattern {pat.pattern}")
+
+          print("OK security hygiene scan")
+          PY

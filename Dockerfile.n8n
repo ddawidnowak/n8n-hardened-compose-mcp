@@ -1,0 +1,95 @@
+# syntax=docker/dockerfile:1.7
+
+# -----------------------------------------------------------------------------
+# Hardened Multi-Stage n8n Runtime Image
+# -----------------------------------------------------------------------------
+# - Base image strictly pinned via N8N_VERSION (must match n8nio/runners tag).
+# - Includes sqlite3 CLI for WAL-safe online `.backup` snapshots.
+# - Optional Oracle Instant Client (Thick Mode) build path controlled by
+#   INSTALL_ORACLE_CLIENT=true for enterprises requiring Oracle Native Network
+#   Encryption (NNE) or legacy auth protocols unsupported by Thin Mode.
+# - Zero hardcoded private download URLs, vendor credentials, or secrets.
+# -----------------------------------------------------------------------------
+
+ARG N8N_VERSION=2.0.0
+ARG INSTALL_ORACLE_CLIENT=false
+ARG ORACLE_CLIENT_URL=""
+ARG ORACLE_CLIENT_SHA256=""
+
+# -----------------------------------------------------------------------------
+# Stage 1: Optional Oracle Instant Client Fetch & Unpack
+# -----------------------------------------------------------------------------
+FROM alpine:3.21 AS oracle-client-stage
+
+ARG INSTALL_ORACLE_CLIENT
+ARG ORACLE_CLIENT_URL
+ARG ORACLE_CLIENT_SHA256
+
+RUN set -eux; \
+    mkdir -p /opt/oracle/instantclient /opt/oracle/network/admin; \
+    if [ "${INSTALL_ORACLE_CLIENT}" = "true" ]; then \
+        if [ -z "${ORACLE_CLIENT_URL}" ]; then \
+            echo "ERROR: ORACLE_CLIENT_URL build-arg is required when INSTALL_ORACLE_CLIENT=true" >&2; \
+            exit 1; \
+        fi; \
+        apk add --no-cache curl unzip; \
+        curl -fsSL --proto '=https' --tlsv1.2 "${ORACLE_CLIENT_URL}" -o /tmp/instantclient.zip; \
+        if [ -n "${ORACLE_CLIENT_SHA256}" ]; then \
+            echo "${ORACLE_CLIENT_SHA256}  /tmp/instantclient.zip" | sha256sum -c -; \
+        fi; \
+        unzip -q /tmp/instantclient.zip -d /tmp/oracle-unpack; \
+        EXTRACTED_DIR="$(find /tmp/oracle-unpack -mindepth 1 -maxdepth 1 -type d | head -n 1)"; \
+        if [ -n "${EXTRACTED_DIR}" ]; then \
+            cp -a "${EXTRACTED_DIR}/." /opt/oracle/instantclient/; \
+        else \
+            cp -a /tmp/oracle-unpack/. /opt/oracle/instantclient/; \
+        fi; \
+        rm -rf /tmp/instantclient.zip /tmp/oracle-unpack; \
+    fi
+
+# -----------------------------------------------------------------------------
+# Stage 2: Hardened n8n Runtime
+# -----------------------------------------------------------------------------
+FROM docker.n8n.io/n8nio/n8n:${N8N_VERSION} AS runtime
+
+ARG N8N_VERSION
+ARG INSTALL_ORACLE_CLIENT
+
+LABEL org.opencontainers.image.title="n8n-hardened-compose-mcp" \
+      org.opencontainers.image.description="Hardened self-hosted n8n runtime with SQLite online-backup tooling, custom PKI mount point, and optional Oracle Thick Mode extensibility" \
+      org.opencontainers.image.authors="Dawid Nowak" \
+      org.opencontainers.image.version="${N8N_VERSION}" \
+      org.opencontainers.image.licenses="MIT"
+
+USER root
+
+# Install minimal runtime utilities:
+# - sqlite: enables WAL-safe online `sqlite3 ... ".backup ..."` snapshots
+# - ca-certificates: standard trust bundle alongside NODE_EXTRA_CA_CERTS
+# When INSTALL_ORACLE_CLIENT=true, also install musl-to-glibc compatibility
+# packages required by Oracle Instant Client (Thick Mode + Native Network Encryption).
+RUN set -eux; \
+    apk add --no-cache ca-certificates sqlite; \
+    if [ "${INSTALL_ORACLE_CLIENT}" = "true" ]; then \
+        apk add --no-cache gcompat libc6-compat libaio libnsl; \
+        if [ -e /usr/lib/libnsl.so.2 ] && [ ! -e /usr/lib/libnsl.so.1 ]; then \
+            ln -s /usr/lib/libnsl.so.2 /usr/lib/libnsl.so.1; \
+        fi; \
+    fi; \
+    mkdir -p /certs /opt/oracle/instantclient /opt/oracle/network/admin; \
+    chown -R node:node /opt/oracle; \
+    chmod 0755 /certs /opt/oracle /opt/oracle/instantclient /opt/oracle/network/admin
+
+COPY --from=oracle-client-stage --chown=node:node /opt/oracle/instantclient /opt/oracle/instantclient
+
+# Thick Mode environment variables (harmless empty directory when disabled).
+# Mount an enterprise `sqlnet.ora` into /opt/oracle/network/admin (read-only) to
+# enforce Native Network Encryption (SQLNET.ENCRYPTION_CLIENT=REQUIRED).
+ENV ORACLE_HOME=/opt/oracle/instantclient \
+    TNS_ADMIN=/opt/oracle/network/admin \
+    LD_LIBRARY_PATH=/opt/oracle/instantclient
+
+# Always drop back to the unprivileged node user (UID/GID 1000).
+USER node
+
+EXPOSE 5678 5679

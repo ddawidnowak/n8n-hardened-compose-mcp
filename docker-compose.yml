@@ -1,0 +1,280 @@
+# =============================================================================
+# Hardened 4-Container Self-Hosted n8n Stack with External Runners, Caddy PKI,
+# and Network-Isolated n8n-mcp (Model Context Protocol)
+# =============================================================================
+# Network topology:
+#   - edge     : public/host ingress to Caddy only (ports 80/443).
+#   - egress   : controlled outbound HTTP/S access for n8n workflow nodes.
+#   - internal : Docker `internal: true` (ZERO outbound internet gateway).
+#                Hosts n8n <-> n8n-runners (task broker :5679),
+#                n8n <-> n8n-mcp (REST API :5678), and Caddy upstream proxy.
+#
+# SELinux note (RHEL / Rocky / Alma / Fedora with Enforcing mode):
+#   - Append `:z` to read-only bind mounts shared across multiple containers
+#     (e.g. `./certs/local-ca.crt:/certs/local-ca.crt:ro,z`).
+#   - Append `:Z` to private bind mounts owned by a single container
+#     (e.g. `./Caddyfile:/etc/caddy/Caddyfile:ro,Z`).
+#   - Never use `:Z` on a file shared by multiple containers, or the second
+#     container's relabeling will lock out the first.
+# =============================================================================
+
+services:
+  # ---------------------------------------------------------------------------
+  # 1. Core n8n Orchestrator (Broker + Scheduler + UI/Webhook API)
+  # ---------------------------------------------------------------------------
+  n8n:
+    build:
+      context: .
+      dockerfile: Dockerfile.n8n
+      args:
+        N8N_VERSION: ${N8N_VERSION:-2.0.0}
+        INSTALL_ORACLE_CLIENT: ${INSTALL_ORACLE_CLIENT:-false}
+        ORACLE_CLIENT_URL: ${ORACLE_CLIENT_URL:-}
+        ORACLE_CLIENT_SHA256: ${ORACLE_CLIENT_SHA256:-}
+    image: local/n8n-hardened:${N8N_VERSION:-2.0.0}
+    container_name: n8n-core
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    expose:
+      - "5678"
+      - "5679"
+    environment:
+      # Core host & reverse-proxy configuration
+      N8N_HOST: ${N8N_DOMAIN:-n8n.local.test}
+      N8N_PORT: "5678"
+      N8N_PROTOCOL: https
+      WEBHOOK_URL: https://${N8N_DOMAIN:-n8n.local.test}/
+      N8N_EDITOR_BASE_URL: https://${N8N_DOMAIN:-n8n.local.test}
+      N8N_PROXY_HOPS: "1"
+      N8N_SECURE_COOKIE: "true"
+      GENERIC_TIMEZONE: ${GENERIC_TIMEZONE:-UTC}
+      TZ: ${GENERIC_TIMEZONE:-UTC}
+
+      # Encryption & runtime security hardening
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?Set N8N_ENCRYPTION_KEY in .env}
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "true"
+      N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: "true"
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+      N8N_PERSONALIZATION_ENABLED: "false"
+
+      # V8 heap ceiling intentionally sized below container cgroup memory limit
+      # (1536 MB heap inside 2048 MB container) so GC runs before Linux OOM killer.
+      NODE_OPTIONS: --max-old-space-size=${N8N_V8_MAX_OLD_SPACE_MB:-1536}
+
+      # Explicit corporate/dev PKI trust (NEVER set NODE_TLS_REJECT_UNAUTHORIZED=0)
+      NODE_EXTRA_CA_CERTS: /certs/local-ca.crt
+
+      # SQLite WAL mode + connection pooling & filesystem binary storage
+      # Setting DB_SQLITE_POOL_SIZE > 0 enables WAL mode and concurrent readers.
+      DB_TYPE: sqlite
+      DB_SQLITE_POOL_SIZE: ${DB_SQLITE_POOL_SIZE:-4}
+      DB_SQLITE_VACUUM_ON_STARTUP: "false"
+      N8N_DEFAULT_BINARY_DATA_MODE: filesystem
+
+      # Bounded execution retention to prevent unbounded SQLite growth
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: ${EXECUTIONS_DATA_MAX_AGE:-168}
+      EXECUTIONS_DATA_PRUNE_MAX_COUNT: ${EXECUTIONS_DATA_PRUNE_MAX_COUNT:-10000}
+
+      # External Task Runner Broker (Code nodes execute in isolated n8n-runners)
+      N8N_RUNNERS_MODE: external
+      N8N_RUNNERS_AUTH_TOKEN: ${N8N_RUNNERS_AUTH_TOKEN:?Set N8N_RUNNERS_AUTH_TOKEN in .env}
+      N8N_RUNNERS_BROKER_LISTEN_ADDRESS: 0.0.0.0
+      N8N_RUNNERS_BROKER_PORT: "5679"
+      N8N_NATIVE_PYTHON_RUNNER: "true"
+    volumes:
+      - n8n_data:/home/node/.n8n
+      # SELinux hosts: append `,z` to this shared read-only CA mount (`:ro,z`)
+      - ./certs/local-ca.crt:/certs/local-ca.crt:ro
+    networks:
+      - internal
+      - egress
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2048M
+        reservations:
+          cpus: "0.5"
+          memory: 512M
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "wget -q -T 5 -O - http://127.0.0.1:5678/healthz 2>/dev/null | grep -qF '\"status\":\"ok\"' || exit 1"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 45s
+
+  # ---------------------------------------------------------------------------
+  # 2. Isolated External JS/Python Task Runners
+  # ---------------------------------------------------------------------------
+  # Strictly separated from `n8n_data` volume (no access to SQLite DB or
+  # credential encryption key) and attached ONLY to the `internal` network
+  # (zero outbound internet egress). Image tag must match N8N_VERSION exactly.
+  n8n-runners:
+    image: docker.n8n.io/n8nio/runners:${N8N_VERSION:-2.0.0}
+    container_name: n8n-runners
+    restart: unless-stopped
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:size=128M,nosuid,nodev
+    environment:
+      N8N_RUNNERS_TASK_BROKER_URI: http://n8n:5679
+      N8N_RUNNERS_AUTH_TOKEN: ${N8N_RUNNERS_AUTH_TOKEN:?Set N8N_RUNNERS_AUTH_TOKEN in .env}
+      N8N_RUNNERS_AUTO_SHUTDOWN_TIMEOUT: ${N8N_RUNNERS_AUTO_SHUTDOWN_TIMEOUT:-15}
+      N8N_RUNNERS_MAX_CONCURRENCY: ${N8N_RUNNERS_MAX_CONCURRENCY:-5}
+      NODE_OPTIONS: --max-old-space-size=${RUNNERS_V8_MAX_OLD_SPACE_MB:-768}
+      NODE_EXTRA_CA_CERTS: /certs/local-ca.crt
+      GENERIC_TIMEZONE: ${GENERIC_TIMEZONE:-UTC}
+      TZ: ${GENERIC_TIMEZONE:-UTC}
+    volumes:
+      # Intentionally NO n8n_data volume mount here.
+      # SELinux hosts: append `,z` (`:ro,z`).
+      - ./certs/local-ca.crt:/certs/local-ca.crt:ro
+    depends_on:
+      n8n:
+        condition: service_healthy
+    networks:
+      - internal
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1024M
+        reservations:
+          cpus: "0.25"
+          memory: 256M
+
+  # ---------------------------------------------------------------------------
+  # 3. Caddy TLS / HTTP2 / WebSocket / SSE Reverse Proxy
+  # ---------------------------------------------------------------------------
+  caddy:
+    image: caddy:${CADDY_VERSION:-2.9-alpine}
+    container_name: n8n-caddy
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      N8N_DOMAIN: ${N8N_DOMAIN:-n8n.local.test}
+      MCP_DOMAIN: ${MCP_DOMAIN:-mcp.local.test}
+    volumes:
+      # SELinux hosts: append `,Z` to Caddyfile (private) and `,z` to certs (shared)
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./certs:/etc/caddy/certs:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      n8n:
+        condition: service_healthy
+    networks:
+      - edge
+      - internal
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+        reservations:
+          cpus: "0.1"
+          memory: 64M
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "wget -q -T 5 --spider http://127.0.0.1:2019/config/ || exit 1"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  # ---------------------------------------------------------------------------
+  # 4. Network-Isolated n8n-mcp (Model Context Protocol Server)
+  # ---------------------------------------------------------------------------
+  # Pinned behind the `internal` network with NO host ports published.
+  # Accessible exclusively through Caddy TLS (restricted to private IP ranges)
+  # and guarded by a required Bearer AUTH_TOKEN.
+  n8n-mcp:
+    image: ghcr.io/czlonkowski/n8n-mcp:${N8N_MCP_VERSION:-latest}
+    container_name: n8n-mcp
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    expose:
+      - "3000"
+    environment:
+      MCP_MODE: http
+      USE_FIXED_HTTP: "true"
+      NODE_ENV: production
+      LOG_LEVEL: ${N8N_MCP_LOG_LEVEL:-info}
+      PORT: "3000"
+      AUTH_TOKEN: ${N8N_MCP_AUTH_TOKEN:?Set N8N_MCP_AUTH_TOKEN in .env}
+      N8N_API_URL: http://n8n:5678
+      N8N_API_KEY: ${N8N_API_KEY:?Set N8N_API_KEY in .env}
+      NODE_OPTIONS: --max-old-space-size=${MCP_V8_MAX_OLD_SPACE_MB:-384}
+      NODE_EXTRA_CA_CERTS: /certs/local-ca.crt
+    volumes:
+      - n8n_mcp_data:/app/data
+      # SELinux hosts: append `,z` (`:ro,z`)
+      - ./certs/local-ca.crt:/certs/local-ca.crt:ro
+    depends_on:
+      n8n:
+        condition: service_healthy
+    networks:
+      - internal
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+        reservations:
+          cpus: "0.1"
+          memory: 128M
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+volumes:
+  n8n_data:
+    driver: local
+  n8n_mcp_data:
+    driver: local
+  caddy_data:
+    driver: local
+  caddy_config:
+    driver: local
+
+networks:
+  edge:
+    driver: bridge
+  egress:
+    driver: bridge
+  internal:
+    driver: bridge
+    internal: true

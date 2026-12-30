@@ -1,0 +1,271 @@
+{
+  "name": "Monitor internal API health and alert on failure",
+  "description": "Probes an internal HTTPS health endpoint every 5 minutes in UTC and dispatches structured outage or degraded-status alerts via credential-bound webhooks. Built to verify internal PKI certificates via NODE_EXTRA_CA_CERTS and surface silent upstream degradations without hardcoded secrets or noisy healthy runs.",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Monitor internal API health\n**Why this workflow exists:** Continuously probes an internal HTTPS service (`api.acme.internal/healthz`) on a 5-minute UTC schedule and dispatches structured alerts when the endpoint is unreachable or returns a degraded payload.\n\n**Hardened patterns demonstrated:**\n- **Zero hardcoded secrets:** Both the API probe (`httpHeaderAuth`) and alert webhook (`httpBearerAuth`) reference n8n encrypted credentials—never plain text or `$env`.\n- **Custom PKI TLS verification:** Trusts `acme.internal` certificates via `NODE_EXTRA_CA_CERTS=/certs/local-ca.crt`.\n- **Resilient error handling:** Retries transient network errors (3 tries, 5s wait) before routing failures through `onError: continueErrorOutput` (`main[1]`).\n- **Zero Set/Code antipatterns:** Expressions are inlined cleanly at the consuming nodes using node-name references and Luxon.\n\n**Setup after import:**\n1. Create an `httpHeaderAuth` credential (`Acme Internal API Health Key`) and an `httpBearerAuth` credential (`Acme Ops Alert Webhook Bearer`), then bind both in the HTTP nodes.\n2. Assign an instance-level Error Workflow in Workflow Settings to catch alerts if the alert webhook itself is down.",
+        "height": 448,
+        "width": 384,
+        "color": 7
+      },
+      "id": "b7c4a1e0-1000-4000-8000-000000000001",
+      "name": "Architecture & setup guide",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        16,
+        16
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Scheduled probe & validation\nRuns every 5m (UTC), retries transient blips, and checks status === \"ok\".",
+        "height": 288,
+        "width": 688,
+        "color": 5
+      },
+      "id": "b7c4a1e0-1000-4000-8000-000000000002",
+      "name": "Zone: scheduled probe & validation",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        432,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Alert dispatch\nHandles both degraded 200 payloads and full endpoint outages.",
+        "height": 464,
+        "width": 288,
+        "color": 3
+      },
+      "id": "b7c4a1e0-1000-4000-8000-000000000003",
+      "name": "Zone: alert dispatch",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1152,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      },
+      "id": "b7c4a1e0-1000-4000-8000-000000000010",
+      "name": "Check every 5 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        496,
+        112
+      ],
+      "notes": "Uses workflow-level timezone (UTC) to avoid DST drift."
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "https://api.acme.internal/healthz",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "b7c4a1e0-1000-4000-8000-000000000020",
+      "name": "Probe internal API health",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        112
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Acme Internal API Health Key"
+        }
+      },
+      "notes": "Verifies internal PKI via NODE_EXTRA_CA_CERTS. Absorbs transient network blips (3 retries, 5s wait) before emitting to the error branch (main[1])."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "health-status-equals-ok",
+              "leftValue": "={{ $('Probe internal API health').item.json.status }}",
+              "rightValue": "ok",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "b7c4a1e0-1000-4000-8000-000000000030",
+      "name": "Verify healthy status payload",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        944,
+        112
+      ],
+      "notes": "True branch terminates cleanly without alert noise; false branch alerts on HTTP 200 responses with degraded status bodies."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://alerts.acme.internal/hooks/healthcheck",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ {\n  // Degraded payload alert: HTTP 2xx returned, but body status !== \"ok\"\n  severity: 'warning',\n  event: 'healthcheck_degraded',\n  service: 'api.acme.internal',\n  reportedStatus: $('Probe internal API health').item.json.status ?? 'unknown',\n  details: $('Probe internal API health').item.json.details ?? 'Health status field did not equal ok',\n  workflow: $workflow.name,\n  executionId: $execution.id,\n  scheduledAt: $('Check every 5 minutes').item.json.timestamp ?? null,\n  checkedAt: DateTime.now().toISO()\n} }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "b7c4a1e0-1000-4000-8000-000000000040",
+      "name": "Send degraded status alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1248,
+        112
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Acme Ops Alert Webhook Bearer"
+        }
+      },
+      "notes": "Uses httpBearerAuth credential (never hardcoded Authorization headers). Leave onError at stopWorkflow so webhook failures escalate to the workflow-level Error Workflow."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://alerts.acme.internal/hooks/healthcheck",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ {\n  // Outage alert: wired to Probe internal API health error output (main[1])\n  severity: 'critical',\n  event: 'healthcheck_outage',\n  service: 'api.acme.internal',\n  httpCode: $json.error?.httpCode ?? null,\n  errorMessage: $json.error?.message ?? $json.message ?? 'Upstream health endpoint unreachable',\n  workflow: $workflow.name,\n  executionId: $execution.id,\n  scheduledAt: $('Check every 5 minutes').item.json.timestamp ?? null,\n  checkedAt: DateTime.now().toISO()\n} }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "b7c4a1e0-1000-4000-8000-000000000050",
+      "name": "Send endpoint outage alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1248,
+        304
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Acme Ops Alert Webhook Bearer"
+        }
+      },
+      "notes": "Triggered exclusively when Probe internal API health exhausts retries and emits on its error output branch. Unhandled alert delivery failures escalate to the instance Error Workflow."
+    }
+  ],
+  "connections": {
+    "Check every 5 minutes": {
+      "main": [
+        [
+          {
+            "node": "Probe internal API health",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Probe internal API health": {
+      "main": [
+        [
+          {
+            "node": "Verify healthy status payload",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send endpoint outage alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify healthy status payload": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Send degraded status alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "UTC",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "none",
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [
+    {
+      "name": "monitoring"
+    },
+    {
+      "name": "healthcheck"
+    },
+    {
+      "name": "ops"
+    }
+  ],
+  "pinData": {}
+}
